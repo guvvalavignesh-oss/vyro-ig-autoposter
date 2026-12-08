@@ -33,5 +33,5 @@ jobs:
           META_ACCESS_TOKEN_EN: ${{ secrets.META_ACCESS_TOKEN_EN }}
           IG_USER_ID_TE: ${{ secrets.IG_USER_ID_TE }}
           META_ACCESS_TOKEN_TE: ${{ secrets.META_ACCESS_TOKEN_TE }}
-          MAX_POSTS_PER_PAGE_PER_DAY: "16"
+          MAX_POSTS_PER_PAGE_PER_DAY: "60"
         run: python post_reels.py
