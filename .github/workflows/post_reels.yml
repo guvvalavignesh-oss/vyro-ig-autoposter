@@ -1,0 +1,37 @@
+name: VYRO Hourly Instagram Reels Auto-Poster
+
+on:
+  schedule:
+    - cron: "30 1-16 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: vyro-ig-autoposter
+  cancel-in-progress: false
+
+jobs:
+  publish-reels:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install google-api-python-client google-auth gspread requests
+
+      - name: Publish due EN & TE Reels
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          IG_USER_ID_EN: ${{ secrets.IG_USER_ID_EN }}
+          META_ACCESS_TOKEN_EN: ${{ secrets.META_ACCESS_TOKEN_EN }}
+          IG_USER_ID_TE: ${{ secrets.IG_USER_ID_TE }}
+          META_ACCESS_TOKEN_TE: ${{ secrets.META_ACCESS_TOKEN_TE }}
+          MAX_POSTS_PER_PAGE_PER_DAY: "15"
+        run: python post_reels.py
