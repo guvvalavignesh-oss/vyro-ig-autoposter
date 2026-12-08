@@ -14,7 +14,7 @@ from googleapiclient.http import MediaIoBaseDownload
 
 IST = timezone(timedelta(hours=5, minutes=30))
 GRAPH_VERSION = os.environ.get("META_GRAPH_VERSION", "v27.0")
-MAX_POSTS_PER_PAGE_PER_DAY = int(os.environ.get("MAX_POSTS_PER_PAGE_PER_DAY", "15"))
+MAX_POSTS_PER_PAGE_PER_DAY = int(os.environ.get("MAX_POSTS_PER_PAGE_PER_DAY", "95"))
 QUEUE_TAB_NAME = os.environ.get("QUEUE_TAB_NAME", "Queue")
 
 SCOPES = [
@@ -61,7 +61,6 @@ def parse_scheduled_time(val: str):
 def publish_reel_resumable(ig_user_id: str, access_token: str, mp4_path: str, caption: str) -> str:
     file_size = os.path.getsize(mp4_path)
 
-    # Step 1: Initialize resumable Reel media container
     init_url = f"https://graph.facebook.com/{GRAPH_VERSION}/{ig_user_id}/media"
     init_params = {
         "media_type": "REELS",
@@ -80,7 +79,6 @@ def publish_reel_resumable(ig_user_id: str, access_token: str, mp4_path: str, ca
         f"https://rupload.facebook.com/ig-api-upload/{GRAPH_VERSION}/{container_id}",
     )
 
-    # Step 2: Upload raw MP4 bytes to Meta rupload endpoint
     headers = {
         "Authorization": f"OAuth {access_token}",
         "offset": "0",
@@ -92,9 +90,8 @@ def publish_reel_resumable(ig_user_id: str, access_token: str, mp4_path: str, ca
     if not r_up.ok:
         raise RuntimeError(f"Binary upload failed ({r_up.status_code}): {r_up.text}")
 
-    # Step 3: Poll container status until FINISHED
     status_url = f"https://graph.facebook.com/{GRAPH_VERSION}/{container_id}"
-    for attempt in range(30):  # up to 5 minutes
+    for attempt in range(30):
         time.sleep(10)
         r_st = requests.get(
             status_url,
@@ -113,7 +110,6 @@ def publish_reel_resumable(ig_user_id: str, access_token: str, mp4_path: str, ca
     else:
         raise TimeoutError(f"Container {container_id} did not finish processing in time")
 
-    # Step 4: Publish the container
     pub_url = f"https://graph.facebook.com/{GRAPH_VERSION}/{ig_user_id}/media_publish"
     r_pub = requests.post(
         pub_url,
@@ -165,7 +161,6 @@ def main():
     current_time = now_ist()
     today_prefix = current_time.strftime("%Y-%m-%d")
 
-    # Count already-posted Reels today per page
     posted_today = {"EN": 0, "TE": 0}
     for row in all_values[1:]:
         row_padded = row + [""] * (len(headers) - len(row))
@@ -183,13 +178,7 @@ def main():
             print(f"[{page_code}] Skipping — IG_USER_ID_{page_code} or META_ACCESS_TOKEN_{page_code} not configured.")
             continue
 
-        if posted_today[page_code] >= MAX_POSTS_PER_PAGE_PER_DAY:
-            print(f"[{page_code}] Daily cap reached ({posted_today[page_code]}/{MAX_POSTS_PER_PAGE_PER_DAY}).")
-            continue
-
-        # Find first READY row for this page whose scheduled time has arrived (or is blank)
-        target_row_idx = None
-        target_row = None
+        due_rows = []
         for idx, row in enumerate(all_values[1:], start=2):
             row_padded = row + [""] * (len(headers) - len(row))
             pg = row_padded[col["Page"] - 1].strip().upper()
@@ -199,49 +188,55 @@ def main():
                 continue
             sched_dt = parse_scheduled_time(row_padded[col["Scheduled_Time_IST"] - 1])
             if sched_dt is None or sched_dt <= current_time:
-                target_row_idx = idx
-                target_row = row_padded
-                break
+                due_rows.append((idx, row_padded))
 
-        if not target_row:
+        if not due_rows:
             print(f"[{page_code}] No READY Reels due right now.")
             continue
 
-        topic = target_row[col["Topic"] - 1].strip()
-        caption = target_row[col["Caption_And_Hashtags"] - 1].strip()
-        file_id = target_row[col["Drive_File_ID"] - 1].strip()
-        print(f"[{page_code}] Publishing row {target_row_idx}: {topic} (Drive ID: {file_id})")
+        for pos, (target_row_idx, target_row) in enumerate(due_rows):
+            if posted_today[page_code] >= MAX_POSTS_PER_PAGE_PER_DAY:
+                print(f"[{page_code}] Daily cap reached ({posted_today[page_code]}/{MAX_POSTS_PER_PAGE_PER_DAY}).")
+                break
 
-        # Mark UPLOADING to prevent duplicate posts
-        sheet.update_cell(target_row_idx, col["Status"], "UPLOADING")
+            topic = target_row[col["Topic"] - 1].strip()
+            caption = target_row[col["Caption_And_Hashtags"] - 1].strip()
+            file_id = target_row[col["Drive_File_ID"] - 1].strip()
+            print(f"[{page_code}] Publishing row {target_row_idx}: {topic} (Drive ID: {file_id})")
 
-        tmp_path = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
-                tmp_path = tmp.name
-            size_bytes = download_drive_file(drive_service, file_id, tmp_path)
-            print(f"  Downloaded {size_bytes / (1024 * 1024):.2f} MB")
+            sheet.update_cell(target_row_idx, col["Status"], "UPLOADING")
 
-            post_id = publish_reel_resumable(
-                ig_user_id=cfg["ig_user_id"],
-                access_token=cfg["access_token"],
-                mp4_path=tmp_path,
-                caption=caption,
-            )
-            posted_ts = now_ist().strftime("%Y-%m-%d %H:%M")
-            sheet.update_cell(target_row_idx, col["Status"], "POSTED")
-            sheet.update_cell(target_row_idx, col["Instagram_Post_ID"], str(post_id))
-            sheet.update_cell(target_row_idx, col["Posted_At_IST"], posted_ts)
-            sheet.update_cell(target_row_idx, col["Error_Log"], "")
-            print(f"  SUCCESS [{page_code}] Instagram Post ID: {post_id}")
-        except Exception as exc:
-            err_msg = str(exc)[:500]
-            print(f"  FAILED [{page_code}] Row {target_row_idx}: {err_msg}", file=sys.stderr)
-            sheet.update_cell(target_row_idx, col["Status"], "FAILED")
-            sheet.update_cell(target_row_idx, col["Error_Log"], err_msg)
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                os.remove(tmp_path)
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
+                    tmp_path = tmp.name
+                size_bytes = download_drive_file(drive_service, file_id, tmp_path)
+                print(f"  Downloaded {size_bytes / (1024 * 1024):.2f} MB")
+
+                post_id = publish_reel_resumable(
+                    ig_user_id=cfg["ig_user_id"],
+                    access_token=cfg["access_token"],
+                    mp4_path=tmp_path,
+                    caption=caption,
+                )
+                posted_ts = now_ist().strftime("%Y-%m-%d %H:%M")
+                sheet.update_cell(target_row_idx, col["Status"], "POSTED")
+                sheet.update_cell(target_row_idx, col["Instagram_Post_ID"], str(post_id))
+                sheet.update_cell(target_row_idx, col["Posted_At_IST"], posted_ts)
+                sheet.update_cell(target_row_idx, col["Error_Log"], "")
+                posted_today[page_code] += 1
+                print(f"  SUCCESS [{page_code}] Instagram Post ID: {post_id}")
+            except Exception as exc:
+                err_msg = str(exc)[:500]
+                print(f"  FAILED [{page_code}] Row {target_row_idx}: {err_msg}", file=sys.stderr)
+                sheet.update_cell(target_row_idx, col["Status"], "FAILED")
+                sheet.update_cell(target_row_idx, col["Error_Log"], err_msg)
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+
+            if pos < len(due_rows) - 1:
+                time.sleep(10)
 
 
 if __name__ == "__main__":
