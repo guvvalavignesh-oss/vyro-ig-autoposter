@@ -2,7 +2,7 @@ name: VYRO Hourly Instagram Reels Auto-Poster
 
 on:
   schedule:
-    - cron: "45 1-16 * * *"
+    - cron: "15,45 1-16 * * *"
   workflow_dispatch:
 
 concurrency:
