@@ -2,7 +2,7 @@ name: VYRO Hourly Instagram Reels Auto-Poster
 
 on:
   schedule:
-    - cron: '*/30 * * * *' # Checks every 30 minutes, 24/7 day and night
+    - cron: '7/37 * * * *' # Checks every 30 minutes, 24/7 day and night
   workflow_dispatch:       # Manual "Run workflow" anytime
 
 concurrency:
