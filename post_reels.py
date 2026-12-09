@@ -1,242 +1,258 @@
 import io
 import json
 import os
-import sys
-import tempfile
+import re
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
 
-import gspread
 import requests
-from google.oauth2.service_account import Credentials
+from google.oauth2 import service_account
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
 IST = timezone(timedelta(hours=5, minutes=30))
-GRAPH_VERSION = os.environ.get("META_GRAPH_VERSION", "v27.0")
-MAX_POSTS_PER_PAGE_PER_DAY = int(os.environ.get("MAX_POSTS_PER_PAGE_PER_DAY", "95"))
-QUEUE_TAB_NAME = os.environ.get("QUEUE_TAB_NAME", "Queue")
+GRAPH_BASE = "https://graph.facebook.com/v22.0"
+RUPLOAD_BASE = "https://rupload.facebook.com/ig-api-upload/v22.0"
+MAX_RETRIES_PER_ROW = 5
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive.readonly",
+    "https://www.googleapis.com/auth/drive",
 ]
 
 
-def now_ist() -> datetime:
-    return datetime.now(IST)
-
-
 def get_google_clients():
-    sa_json = os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]
-    creds_info = json.loads(sa_json)
-    creds = Credentials.from_service_account_info(creds_info, scopes=SCOPES)
-    gc = gspread.authorize(creds)
-    drive_service = build("drive", "v3", credentials=creds)
-    return gc, drive_service
+    sa_info = json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"])
+    creds = service_account.Credentials.from_service_account_info(sa_info, scopes=SCOPES)
+    sheets = build("sheets", "v4", credentials=creds)
+    drive = build("drive", "v3", credentials=creds)
+    return sheets, drive
 
 
-def download_drive_file(drive_service, file_id: str, dest_path: str) -> int:
-    request = drive_service.files().get_media(fileId=file_id, supportsAllDrives=True)
-    with io.FileIO(dest_path, "wb") as fh:
-        downloader = MediaIoBaseDownload(fh, request, chunksize=8 * 1024 * 1024)
-        done = False
-        while not done:
-            _, done = downloader.next_chunk()
-    return os.path.getsize(dest_path)
+def download_drive_file(drive, file_id: str) -> bytes:
+    request = drive.files().get_media(fileId=file_id)
+    fh = io.BytesIO()
+    downloader = MediaIoBaseDownload(fh, request)
+    done = False
+    while not done:
+        _, done = getattr(downloader, "next_chunk")()
+    return fh.getvalue()
 
 
-def parse_scheduled_time(val: str):
-    val = (val or "").strip()
-    if not val:
-        return None
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M", "%Y/%m/%d %H:%M"):
-        try:
-            return datetime.strptime(val, fmt).replace(tzinfo=IST)
-        except ValueError:
-            continue
-    return None
+def update_row(sheets, spreadsheet_id: str, row_num: int, status: str, ig_id: str = "", posted_at: str = "", error_log: str = ""):
+    sheets.spreadsheets().values().update(
+        spreadsheetId=spreadsheet_id,
+        range=f"Queue!F{row_num}:I{row_num}",
+        valueInputOption="RAW",
+        body={"values": [[status, ig_id, posted_at, error_log[:500]]]},
+    ).execute()
 
 
-def publish_reel_resumable(ig_user_id: str, access_token: str, mp4_path: str, caption: str) -> str:
-    file_size = os.path.getsize(mp4_path)
-
-    init_url = f"https://graph.facebook.com/{GRAPH_VERSION}/{ig_user_id}/media"
-    init_params = {
-        "media_type": "REELS",
-        "upload_type": "resumable",
-        "caption": caption,
-        "share_to_feed": "true",
-        "access_token": access_token,
-    }
-    r_init = requests.post(init_url, data=init_params, timeout=60)
-    if not r_init.ok:
-        raise RuntimeError(f"Init container failed ({r_init.status_code}): {r_init.text}")
-    init_data = r_init.json()
-    container_id = init_data["id"]
-    upload_uri = init_data.get(
-        "uri",
-        f"https://rupload.facebook.com/ig-api-upload/{GRAPH_VERSION}/{container_id}",
-    )
-
-    headers = {
-        "Authorization": f"OAuth {access_token}",
-        "offset": "0",
-        "file_size": str(file_size),
-        "Content-Type": "application/octet-stream",
-    }
-    with open(mp4_path, "rb") as f:
-        r_up = requests.post(upload_uri, headers=headers, data=f, timeout=300)
-    if not r_up.ok:
-        raise RuntimeError(f"Binary upload failed ({r_up.status_code}): {r_up.text}")
-
-    status_url = f"https://graph.facebook.com/{GRAPH_VERSION}/{container_id}"
-    for attempt in range(30):
-        time.sleep(10)
-        r_st = requests.get(
-            status_url,
-            params={"fields": "status_code,status", "access_token": access_token},
+def wait_for_container(creation_id: str, token: str, timeout_sec: int = 180):
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        r = requests.request(
+            "GET",
+            f"{GRAPH_BASE}/{creation_id}",
+            params={"fields": "status_code,status", "access_token": token},
             timeout=30,
         )
-        if not r_st.ok:
-            raise RuntimeError(f"Status poll failed ({r_st.status_code}): {r_st.text}")
-        st_data = r_st.json()
-        code = st_data.get("status_code")
-        print(f"  [Poll {attempt + 1}] container={container_id} status={code}")
+        data = r.json()
+        code = data.get("status_code")
         if code == "FINISHED":
-            break
+            return
         if code in ("ERROR", "EXPIRED"):
-            raise RuntimeError(f"Meta processing failed: {st_data}")
-    else:
-        raise TimeoutError(f"Container {container_id} did not finish processing in time")
+            raise RuntimeError(f"Container processing failed: {data}")
+        time.sleep(6)
+    raise RuntimeError("Timed out waiting for Instagram container processing")
 
-    pub_url = f"https://graph.facebook.com/{GRAPH_VERSION}/{ig_user_id}/media_publish"
-    r_pub = requests.post(
-        pub_url,
-        data={"creation_id": container_id, "access_token": access_token},
+
+def publish_container(ig_user_id: str, token: str, creation_id: str) -> str:
+    r = requests.request(
+        "POST",
+        f"{GRAPH_BASE}/{ig_user_id}/media_publish",
+        data={"creation_id": creation_id, "access_token": token},
         timeout=60,
     )
-    if not r_pub.ok:
-        raise RuntimeError(f"Publish failed ({r_pub.status_code}): {r_pub.text}")
-    return r_pub.json()["id"]
+    if r.status_code != 200:
+        raise RuntimeError(f"Publish failed ({r.status_code}): {r.text}")
+    return str(r.json()["id"])
+
+
+def upload_via_resumable(ig_user_id: str, token: str, caption: str, video_bytes: bytes) -> str:
+    r1 = requests.request(
+        "POST",
+        f"{GRAPH_BASE}/{ig_user_id}/media",
+        data={
+            "media_type": "REELS",
+            "upload_type": "resumable",
+            "caption": caption,
+            "share_to_feed": "true",
+            "access_token": token,
+        },
+        timeout=60,
+    )
+    if r1.status_code != 200:
+        raise RuntimeError(f"Create container failed ({r1.status_code}): {r1.text}")
+    creation_id = r1.json()["id"]
+
+    r2 = requests.request(
+        "POST",
+        f"{RUPLOAD_BASE}/{creation_id}",
+        headers={
+            "Authorization": f"OAuth {token}",
+            "offset": "0",
+            "file_size": str(len(video_bytes)),
+            "Content-Type": "application/octet-stream",
+        },
+        data=video_bytes,
+        timeout=180,
+    )
+    if r2.status_code != 200:
+        raise RuntimeError(f"Binary upload failed ({r2.status_code}): {r2.text}")
+
+    wait_for_container(creation_id, token)
+    return publish_container(ig_user_id, token, creation_id)
+
+
+def upload_via_drive_url(drive, file_id: str, ig_user_id: str, token: str, caption: str) -> str:
+    perm = drive.permissions().create(
+        fileId=file_id,
+        body={"type": "anyone", "role": "reader"},
+        fields="id",
+    ).execute()
+    perm_id = perm["id"]
+    try:
+        video_url = f"https://drive.google.com/uc?export=download&confirm=t&id={file_id}"
+        r1 = requests.request(
+            "POST",
+            f"{GRAPH_BASE}/{ig_user_id}/media",
+            data={
+                "media_type": "REELS",
+                "video_url": video_url,
+                "caption": caption,
+                "share_to_feed": "true",
+                "access_token": token,
+            },
+            timeout=60,
+        )
+        if r1.status_code != 200:
+            raise RuntimeError(f"video_url container failed ({r1.status_code}): {r1.text}")
+        creation_id = r1.json()["id"]
+        wait_for_container(creation_id, token, timeout_sec=240)
+        return publish_container(ig_user_id, token, creation_id)
+    finally:
+        try:
+            drive.permissions().delete(fileId=file_id, permissionId=perm_id).execute()
+        except Exception:
+            pass
+
+
+def post_reel_with_fallback(drive, file_id: str, ig_user_id: str, token: str, caption: str) -> str:
+    video_bytes = download_drive_file(drive, file_id)
+    last_err = None
+    for attempt in range(2):
+        try:
+            return upload_via_resumable(ig_user_id, token, caption, video_bytes)
+        except Exception as e:
+            last_err = e
+            print(f"Resumable attempt {attempt + 1} failed: {e}")
+            time.sleep(8)
+
+    print("Switching to Google Drive video_url fallback...")
+    try:
+        return upload_via_drive_url(drive, file_id, ig_user_id, token, caption)
+    except Exception as fallback_err:
+        raise RuntimeError(f"Resumable: {last_err} | Fallback: {fallback_err}")
+
+
+def parse_retry_count(error_log: str) -> int:
+    matches = re.findall(r"Retry\s+(\d+)/", error_log or "")
+    return int(matches[0]) if matches else 0
 
 
 def main():
+    sheets, drive = get_google_clients()
     spreadsheet_id = os.environ["SPREADSHEET_ID"]
-    page_configs = {
-        "EN": {
-            "ig_user_id": os.environ.get("IG_USER_ID_EN", "").strip(),
-            "access_token": os.environ.get("META_ACCESS_TOKEN_EN", "").strip(),
-        },
-        "TE": {
-            "ig_user_id": os.environ.get("IG_USER_ID_TE", "").strip(),
-            "access_token": os.environ.get("META_ACCESS_TOKEN_TE", "").strip(),
-        },
+    max_per_day = int(os.environ.get("MAX_POSTS_PER_PAGE_PER_DAY", "60"))
+    post_gap_seconds = int(os.environ.get("POST_GAP_SECONDS", "600"))
+
+    pages = {
+        "EN": (os.environ["IG_USER_ID_EN"], os.environ["META_ACCESS_TOKEN_EN"]),
+        "TE": (os.environ["IG_USER_ID_TE"], os.environ["META_ACCESS_TOKEN_TE"]),
     }
 
-    gc, drive_service = get_google_clients()
-    sheet = gc.open_by_key(spreadsheet_id).worksheet(QUEUE_TAB_NAME)
-    all_values = sheet.get_all_values()
-    if len(all_values) < 2:
-        print("Queue is empty. Nothing to post.")
+    res = sheets.spreadsheets().values().get(
+        spreadsheetId=spreadsheet_id,
+        range="Queue!A1:I500",
+    ).execute()
+    rows = res.get("values", [])
+    if len(rows) <= 1:
+        print("Queue is empty.")
         return
 
-    headers = [h.strip() for h in all_values[0]]
-    col = {name: idx + 1 for idx, name in enumerate(headers)}
-    required = [
-        "Page",
-        "Topic",
-        "Caption_And_Hashtags",
-        "Drive_File_ID",
-        "Scheduled_Time_IST",
-        "Status",
-        "Instagram_Post_ID",
-        "Posted_At_IST",
-        "Error_Log",
-    ]
-    missing = [c for c in required if c not in col]
-    if missing:
-        raise ValueError(f"Missing required columns in '{QUEUE_TAB_NAME}': {missing}")
-
-    current_time = now_ist()
-    today_prefix = current_time.strftime("%Y-%m-%d")
+    now_ist = datetime.fromtimestamp(time.time(), IST)
+    today_str = now_ist.strftime("%Y-%m-%d")
 
     posted_today = {"EN": 0, "TE": 0}
-    for row in all_values[1:]:
-        row_padded = row + [""] * (len(headers) - len(row))
-        pg = row_padded[col["Page"] - 1].strip().upper()
-        st = row_padded[col["Status"] - 1].strip().upper()
-        posted_at = row_padded[col["Posted_At_IST"] - 1].strip()
-        if pg in posted_today and st == "POSTED" and posted_at.startswith(today_prefix):
-            posted_today[pg] += 1
+    for row in rows[1:]:
+        row_padded = row + [""] * (9 - len(row))
+        page, status, posted_at = row_padded[0].strip().upper(), row_padded[5].strip().upper(), row_padded[7].strip()
+        if page in posted_today and status == "POSTED" and posted_at.startswith(today_str):
+            posted_today[page] += 1
 
-    print(f"Current IST: {current_time.strftime('%Y-%m-%d %H:%M')} | Posted today: {posted_today}")
+    posted_in_this_run = 0
 
-    for page_code in ("EN", "TE"):
-        cfg = page_configs[page_code]
-        if not cfg["ig_user_id"] or not cfg["access_token"]:
-            print(f"[{page_code}] Skipping — IG_USER_ID_{page_code} or META_ACCESS_TOKEN_{page_code} not configured.")
+    for idx, row in enumerate(rows[1:], start=2):
+        row_padded = row + [""] * (9 - len(row))
+        page = row_padded[0].strip().upper()
+        topic = row_padded[1].strip()
+        caption = row_padded[2].strip()
+        file_id = row_padded[3].strip()
+        sched_str = row_padded[4].strip()
+        status = row_padded[5].strip().upper()
+        prev_error = row_padded[8].strip()
+
+        if status != "READY" or page not in pages or not file_id:
             continue
 
-        due_rows = []
-        for idx, row in enumerate(all_values[1:], start=2):
-            row_padded = row + [""] * (len(headers) - len(row))
-            pg = row_padded[col["Page"] - 1].strip().upper()
-            st = row_padded[col["Status"] - 1].strip().upper()
-            file_id = row_padded[col["Drive_File_ID"] - 1].strip()
-            if pg != page_code or st != "READY" or not file_id:
-                continue
-            sched_dt = parse_scheduled_time(row_padded[col["Scheduled_Time_IST"] - 1])
-            if sched_dt is None or sched_dt <= current_time:
-                due_rows.append((idx, row_padded))
-
-        if not due_rows:
-            print(f"[{page_code}] No READY Reels due right now.")
+        if posted_today[page] >= max_per_day:
+            print(f"Row {idx} ({page}): daily cap {max_per_day} reached.")
             continue
 
-        for pos, (target_row_idx, target_row) in enumerate(due_rows):
-            if posted_today[page_code] >= MAX_POSTS_PER_PAGE_PER_DAY:
-                print(f"[{page_code}] Daily cap reached ({posted_today[page_code]}/{MAX_POSTS_PER_PAGE_PER_DAY}).")
-                break
-
-            topic = target_row[col["Topic"] - 1].strip()
-            caption = target_row[col["Caption_And_Hashtags"] - 1].strip()
-            file_id = target_row[col["Drive_File_ID"] - 1].strip()
-            print(f"[{page_code}] Publishing row {target_row_idx}: {topic} (Drive ID: {file_id})")
-
-            sheet.update_cell(target_row_idx, col["Status"], "UPLOADING")
-
-            tmp_path = None
+        if sched_str:
             try:
-                with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp:
-                    tmp_path = tmp.name
-                size_bytes = download_drive_file(drive_service, file_id, tmp_path)
-                print(f"  Downloaded {size_bytes / (1024 * 1024):.2f} MB")
+                sched_dt = datetime.strptime(sched_str[:16], "%Y-%m-%d %H:%M").replace(tzinfo=IST)
+                if sched_dt > datetime.fromtimestamp(time.time(), IST):
+                    continue
+            except ValueError:
+                pass
 
-                post_id = publish_reel_resumable(
-                    ig_user_id=cfg["ig_user_id"],
-                    access_token=cfg["access_token"],
-                    mp4_path=tmp_path,
-                    caption=caption,
-                )
-                posted_ts = now_ist().strftime("%Y-%m-%d %H:%M")
-                sheet.update_cell(target_row_idx, col["Status"], "POSTED")
-                sheet.update_cell(target_row_idx, col["Instagram_Post_ID"], str(post_id))
-                sheet.update_cell(target_row_idx, col["Posted_At_IST"], posted_ts)
-                sheet.update_cell(target_row_idx, col["Error_Log"], "")
-                posted_today[page_code] += 1
-                print(f"  SUCCESS [{page_code}] Instagram Post ID: {post_id}")
-            except Exception as exc:
-                err_msg = str(exc)[:500]
-                print(f"  FAILED [{page_code}] Row {target_row_idx}: {err_msg}", file=sys.stderr)
-                sheet.update_cell(target_row_idx, col["Status"], "FAILED")
-                sheet.update_cell(target_row_idx, col["Error_Log"], err_msg)
-            finally:
-                if tmp_path and os.path.exists(tmp_path):
-                    os.remove(tmp_path)
+        if posted_in_this_run > 0 and post_gap_seconds > 0:
+            print(f"Waiting {post_gap_seconds // 60} minutes before posting Row {idx}...")
+            time.sleep(post_gap_seconds)
 
-            if pos < len(due_rows) - 1:
-                time.sleep(10)
+        ig_user_id, token = pages[page]
+        print(f"Posting Row {idx} ({page}): {topic}")
+        update_row(sheets, spreadsheet_id, idx, "UPLOADING", "", "", prev_error)
+
+        try:
+            ig_post_id = post_reel_with_fallback(drive, file_id, ig_user_id, token, caption)
+            posted_at = datetime.fromtimestamp(time.time(), IST).strftime("%Y-%m-%d %H:%M:%S")
+            update_row(sheets, spreadsheet_id, idx, "POSTED", ig_post_id, posted_at, "")
+            posted_today[page] += 1
+            posted_in_this_run += 1
+            print(f"Row {idx} POSTED: {ig_post_id}")
+        except Exception as e:
+            retries = parse_retry_count(prev_error) + 1
+            if retries < MAX_RETRIES_PER_ROW:
+                err_msg = f"Retry {retries}/{MAX_RETRIES_PER_ROW}: {e}"
+                update_row(sheets, spreadsheet_id, idx, "READY", "", "", err_msg)
+                print(f"Row {idx} failed, auto-requeued as READY ({retries}/{MAX_RETRIES_PER_ROW}): {e}")
+            else:
+                err_msg = f"Retry {retries}/{MAX_RETRIES_PER_ROW} (Final): {e}"
+                update_row(sheets, spreadsheet_id, idx, "FAILED", "", "", err_msg)
+                print(f"Row {idx} marked FAILED after {MAX_RETRIES_PER_ROW} retries: {e}")
 
 
 if __name__ == "__main__":
