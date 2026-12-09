@@ -2,17 +2,17 @@ name: VYRO Hourly Instagram Reels Auto-Poster
 
 on:
   schedule:
-    - cron: "15,45 1-16 * * *"
-  workflow_dispatch:
+    - cron: '*/30 * * * *' # Checks every 30 minutes, 24/7 day and night
+  workflow_dispatch:       # Manual "Run workflow" anytime
 
 concurrency:
-  group: vyro-ig-autoposter
+  group: vyro-reel-poster
   cancel-in-progress: false
 
 jobs:
-  publish-reels:
+  post-reels:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 120   # Enough time for multiple Reels with 10-min gaps
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -20,18 +20,19 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install google-api-python-client google-auth gspread requests
+        run: pip install --no-cache-dir requests google-api-python-client google-auth
 
-      - name: Publish due EN & TE Reels
+      - name: Run VYRO Reel Auto-Poster
         env:
-          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
-          IG_USER_ID_EN: ${{ secrets.IG_USER_ID_EN }}
-          META_ACCESS_TOKEN_EN: ${{ secrets.META_ACCESS_TOKEN_EN }}
-          IG_USER_ID_TE: ${{ secrets.IG_USER_ID_TE }}
-          META_ACCESS_TOKEN_TE: ${{ secrets.META_ACCESS_TOKEN_TE }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets['GOOGLE_SERVICE_ACCOUNT_JSON'] }}
+          SPREADSHEET_ID: ${{ secrets['SPREADSHEET_ID'] }}
+          IG_USER_ID_EN: ${{ secrets['IG_USER_ID_EN'] }}
+          META_ACCESS_TOKEN_EN: ${{ secrets['META_ACCESS_TOKEN_EN'] }}
+          IG_USER_ID_TE: ${{ secrets['IG_USER_ID_TE'] }}
+          META_ACCESS_TOKEN_TE: ${{ secrets['META_ACCESS_TOKEN_TE'] }}
           MAX_POSTS_PER_PAGE_PER_DAY: "60"
+          POST_GAP_SECONDS: "600"
         run: python post_reels.py
