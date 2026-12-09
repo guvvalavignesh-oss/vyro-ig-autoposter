@@ -2,8 +2,8 @@ name: VYRO Hourly Instagram Reels Auto-Poster
 
 on:
   schedule:
-    - cron: '7,27,47 * * * *' # Checks every 30 minutes, 24/7 day and night
-  workflow_dispatch:       # Manual "Run workflow" anytime
+    - cron: '7,27,47 * * * *'
+  workflow_dispatch:
 
 concurrency:
   group: vyro-reel-poster
@@ -12,7 +12,7 @@ concurrency:
 jobs:
   post-reels:
     runs-on: ubuntu-latest
-    timeout-minutes: 120   # Enough time for multiple Reels with 10-min gaps
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -33,6 +33,15 @@ jobs:
           META_ACCESS_TOKEN_EN: ${{ secrets['META_ACCESS_TOKEN_EN'] }}
           IG_USER_ID_TE: ${{ secrets['IG_USER_ID_TE'] }}
           META_ACCESS_TOKEN_TE: ${{ secrets['META_ACCESS_TOKEN_TE'] }}
+          YT_CLIENT_ID: ${{ secrets['YT_CLIENT_ID'] }}
+          YT_CLIENT_SECRET: ${{ secrets['YT_CLIENT_SECRET'] }}
+          YT_REFRESH_TOKEN: ${{ secrets['YT_REFRESH_TOKEN'] }}
+          YT_CLIENT_ID_2: ${{ secrets['YT_CLIENT_ID_2'] }}
+          YT_CLIENT_SECRET_2: ${{ secrets['YT_CLIENT_SECRET_2'] }}
+          YT_REFRESH_TOKEN_2: ${{ secrets['YT_REFRESH_TOKEN_2'] }}
+          YT_CLIENT_ID_3: ${{ secrets['YT_CLIENT_ID_3'] }}
+          YT_CLIENT_SECRET_3: ${{ secrets['YT_CLIENT_SECRET_3'] }}
+          YT_REFRESH_TOKEN_3: ${{ secrets['YT_REFRESH_TOKEN_3'] }}
           MAX_POSTS_PER_PAGE_PER_DAY: "60"
           POST_GAP_SECONDS: "600"
         run: python post_reels.py
