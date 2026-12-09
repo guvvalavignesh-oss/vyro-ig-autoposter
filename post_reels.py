@@ -6,14 +6,17 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import requests
+from google.auth.transport.requests import Request
 from google.oauth2 import service_account
+from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseDownload
+from googleapiclient.http import MediaIoBaseDownload, MediaIoBaseUpload
 
 IST = timezone(timedelta(hours=5, minutes=30))
 GRAPH_BASE = "https://graph.facebook.com/v22.0"
 RUPLOAD_BASE = "https://rupload.facebook.com/ig-api-upload/v22.0"
 MAX_RETRIES_PER_ROW = 5
+YT_DAILY_CAP_PER_PROJECT = 6
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -29,6 +32,28 @@ def get_google_clients():
     return sheets, drive
 
 
+def get_youtube_clients():
+    clients = []
+    suffixes = ["", "_2", "_3"]
+    for sfx in suffixes:
+        cid = os.environ.get(f"YT_CLIENT_ID{sfx}", "").strip()
+        csec = os.environ.get(f"YT_CLIENT_SECRET{sfx}", "").strip()
+        rtok = os.environ.get(f"YT_REFRESH_TOKEN{sfx}", "").strip()
+        if cid and csec and rtok:
+            creds = Credentials(
+                token=None,
+                refresh_token=rtok,
+                token_uri="https://oauth2.googleapis.com/token",
+                client_id=cid,
+                client_secret=csec,
+                scopes=["https://www.googleapis.com/auth/youtube.upload"],
+            )
+            creds.refresh(Request())
+            yt = build("youtube", "v3", credentials=creds)
+            clients.append({"service": yt, "uploads_left": YT_DAILY_CAP_PER_PROJECT})
+    return clients
+
+
 def download_drive_file(drive, file_id: str) -> bytes:
     request = drive.files().get_media(fileId=file_id)
     fh = io.BytesIO()
@@ -39,12 +64,21 @@ def download_drive_file(drive, file_id: str) -> bytes:
     return fh.getvalue()
 
 
-def update_row(sheets, spreadsheet_id: str, row_num: int, status: str, ig_id: str = "", posted_at: str = "", error_log: str = ""):
+def update_ig_row(sheets, spreadsheet_id: str, row_num: int, status: str, ig_id: str = "", posted_at: str = "", error_log: str = ""):
     sheets.spreadsheets().values().update(
         spreadsheetId=spreadsheet_id,
         range=f"Queue!F{row_num}:I{row_num}",
         valueInputOption="RAW",
         body={"values": [[status, ig_id, posted_at, error_log[:500]]]},
+    ).execute()
+
+
+def update_yt_row(sheets, spreadsheet_id: str, row_num: int, yt_status: str, yt_video_id: str = ""):
+    sheets.spreadsheets().values().update(
+        spreadsheetId=spreadsheet_id,
+        range=f"Queue!J{row_num}:K{row_num}",
+        valueInputOption="RAW",
+        body={"values": [[yt_status[:200], yt_video_id]]},
     ).execute()
 
 
@@ -148,8 +182,8 @@ def upload_via_drive_url(drive, file_id: str, ig_user_id: str, token: str, capti
             pass
 
 
-def post_reel_with_fallback(drive, file_id: str, ig_user_id: str, token: str, caption: str) -> str:
-    video_bytes = download_drive_file(drive, file_id)
+def post_reel_with_fallback(drive, file_id: str, ig_user_id: str, token: str, caption: str, cached_bytes=None) -> str:
+    video_bytes = cached_bytes if cached_bytes is not None else download_drive_file(drive, file_id)
     last_err = None
     for attempt in range(2):
         try:
@@ -166,8 +200,35 @@ def post_reel_with_fallback(drive, file_id: str, ig_user_id: str, token: str, ca
         raise RuntimeError(f"Resumable: {last_err} | Fallback: {fallback_err}")
 
 
-def parse_retry_count(error_log: str) -> int:
-    matches = re.findall(r"Retry\s+(\d+)/", error_log or "")
+def upload_youtube_short(yt_service, topic: str, caption: str, video_bytes: bytes) -> str:
+    clean_title = (topic or "VYRO Telugu News").strip()
+    if len(clean_title) > 90:
+        clean_title = clean_title[:87] + "..."
+    title = f"{clean_title} #Shorts"
+    description = f"{caption}\n\n#Shorts #VYROTelugu"
+
+    body = {
+        "snippet": {
+            "title": title,
+            "description": description[:4900],
+            "categoryId": "25",
+            "defaultLanguage": "te",
+        },
+        "status": {
+            "privacyStatus": "public",
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+    media = MediaIoBaseUpload(io.BytesIO(video_bytes), mimetype="video/mp4", chunksize=1024 * 1024, resumable=True)
+    request = yt_service.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = None
+    while response is None:
+        _, response = getattr(request, "next_chunk")()
+    return str(response["id"])
+
+
+def parse_retry_count(text: str) -> int:
+    matches = re.findall(r"Retry\s+(\d+)/", text or "")
     return int(matches[0]) if matches else 0
 
 
@@ -184,7 +245,7 @@ def main():
 
     res = sheets.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id,
-        range="Queue!A1:I500",
+        range="Queue!A1:K500",
     ).execute()
     rows = res.get("values", [])
     if len(rows) <= 1:
@@ -196,15 +257,17 @@ def main():
 
     posted_today = {"EN": 0, "TE": 0}
     for row in rows[1:]:
-        row_padded = row + [""] * (9 - len(row))
+        row_padded = row + [""] * (11 - len(row))
         page, status, posted_at = row_padded[0].strip().upper(), row_padded[5].strip().upper(), row_padded[7].strip()
         if page in posted_today and status == "POSTED" and posted_at.startswith(today_str):
             posted_today[page] += 1
 
     last_posted_at = {"EN": None, "TE": None}
+    video_cache = {}
 
+    # 1. Instagram Reels Posting (EN & TE)
     for idx, row in enumerate(rows[1:], start=2):
-        row_padded = row + [""] * (9 - len(row))
+        row_padded = row + [""] * (11 - len(row))
         page = row_padded[0].strip().upper()
         topic = row_padded[1].strip()
         caption = row_padded[2].strip()
@@ -217,7 +280,7 @@ def main():
             continue
 
         if posted_today[page] >= max_per_day:
-            print(f"Row {idx} ({page}): daily cap {max_per_day} reached.")
+            print(f"Row {idx} ({page}): daily IG cap {max_per_day} reached.")
             continue
 
         if sched_str:
@@ -232,30 +295,92 @@ def main():
         if last_ts is not None and post_gap_seconds > 0:
             remaining = post_gap_seconds - (time.time() - last_ts)
             if remaining > 0:
-                print(f"Waiting {remaining / 60:.1f} min before next {page} Reel (Row {idx})...")
+                print(f"Waiting {remaining / 60:.1f} min before next {page} IG Reel (Row {idx})...")
                 time.sleep(remaining)
 
         ig_user_id, token = pages[page]
-        print(f"Posting Row {idx} ({page}): {topic}")
-        update_row(sheets, spreadsheet_id, idx, "UPLOADING", "", "", prev_error)
+        print(f"Posting Row {idx} ({page}) to Instagram: {topic}")
+        update_ig_row(sheets, spreadsheet_id, idx, "UPLOADING", "", "", prev_error)
 
         try:
-            ig_post_id = post_reel_with_fallback(drive, file_id, ig_user_id, token, caption)
+            if file_id not in video_cache:
+                video_cache[file_id] = download_drive_file(drive, file_id)
+            ig_post_id = post_reel_with_fallback(drive, file_id, ig_user_id, token, caption, cached_bytes=video_cache[file_id])
             posted_at = datetime.fromtimestamp(time.time(), IST).strftime("%Y-%m-%d %H:%M:%S")
-            update_row(sheets, spreadsheet_id, idx, "POSTED", ig_post_id, posted_at, "")
+            update_ig_row(sheets, spreadsheet_id, idx, "POSTED", ig_post_id, posted_at, "")
             posted_today[page] += 1
             last_posted_at[page] = time.time()
-            print(f"Row {idx} POSTED: {ig_post_id}")
+            print(f"Row {idx} IG POSTED: {ig_post_id}")
         except Exception as e:
             retries = parse_retry_count(prev_error) + 1
             if retries < MAX_RETRIES_PER_ROW:
                 err_msg = f"Retry {retries}/{MAX_RETRIES_PER_ROW}: {e}"
-                update_row(sheets, spreadsheet_id, idx, "READY", "", "", err_msg)
-                print(f"Row {idx} failed, auto-requeued as READY ({retries}/{MAX_RETRIES_PER_ROW}): {e}")
+                update_ig_row(sheets, spreadsheet_id, idx, "READY", "", "", err_msg)
+                print(f"Row {idx} IG failed, auto-requeued ({retries}/{MAX_RETRIES_PER_ROW}): {e}")
             else:
                 err_msg = f"Retry {retries}/{MAX_RETRIES_PER_ROW} (Final): {e}"
-                update_row(sheets, spreadsheet_id, idx, "FAILED", "", "", err_msg)
-                print(f"Row {idx} marked FAILED after {MAX_RETRIES_PER_ROW} retries: {e}")
+                update_ig_row(sheets, spreadsheet_id, idx, "FAILED", "", "", err_msg)
+                print(f"Row {idx} IG marked FAILED: {e}")
+
+    # 2. YouTube Shorts Auto-Posting (TE only)
+    try:
+        yt_clients = get_youtube_clients()
+    except Exception as e:
+        print(f"YouTube client init error (Instagram unaffected): {e}")
+        return
+
+    if not yt_clients:
+        print("No YouTube credentials configured; skipping YouTube.")
+        return
+
+    for idx, row in enumerate(rows[1:], start=2):
+        row_padded = row + [""] * (11 - len(row))
+        page = row_padded[0].strip().upper()
+        topic = row_padded[1].strip()
+        caption = row_padded[2].strip()
+        file_id = row_padded[3].strip()
+        sched_str = row_padded[4].strip()
+        ig_status = row_padded[5].strip().upper()
+        yt_status = row_padded[9].strip()
+
+        if page != "TE" or ig_status in ("EXAMPLE", "") or not file_id:
+            continue
+        if yt_status.upper() in ("POSTED", "SKIPPED", "FAILED"):
+            continue
+
+        if sched_str:
+            try:
+                sched_dt = datetime.strptime(sched_str[:16], "%Y-%m-%d %H:%M").replace(tzinfo=IST)
+                if sched_dt > datetime.fromtimestamp(time.time(), IST):
+                    continue
+            except ValueError:
+                pass
+
+        active_client = next((c for c in yt_clients if c["uploads_left"] > 0), None)
+        if not active_client:
+            print("Daily YouTube upload cap reached across configured projects; remaining TE Reels will wait.")
+            break
+
+        try:
+            if file_id not in video_cache:
+                video_cache[file_id] = download_drive_file(drive, file_id)
+            print(f"Uploading Row {idx} (TE) to YouTube Shorts: {topic}")
+            yt_id = upload_youtube_short(active_client["service"], topic, caption, video_cache[file_id])
+            update_yt_row(sheets, spreadsheet_id, idx, "POSTED", yt_id)
+            active_client["uploads_left"] -= 1
+            print(f"Row {idx} YT POSTED: https://youtube.com/shorts/{yt_id}")
+            time.sleep(5)
+        except Exception as e:
+            err_str = str(e)
+            if "quotaExceeded" in err_str or "uploadLimitExceeded" in err_str:
+                active_client["uploads_left"] = 0
+                print(f"YouTube quota reached on current project: {err_str}")
+                continue
+            retries = parse_retry_count(yt_status) + 1
+            if retries < MAX_RETRIES_PER_ROW:
+                update_yt_row(sheets, spreadsheet_id, idx, f"Retry {retries}/{MAX_RETRIES_PER_ROW}: {err_str}", "")
+            else:
+                update_yt_row(sheets, spreadsheet_id, idx, "FAILED", "")
 
 
 if __name__ == "__main__":
