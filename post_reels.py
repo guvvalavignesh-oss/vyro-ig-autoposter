@@ -201,7 +201,7 @@ def main():
         if page in posted_today and status == "POSTED" and posted_at.startswith(today_str):
             posted_today[page] += 1
 
-    posted_in_this_run = 0
+    last_posted_at = {"EN": None, "TE": None}
 
     for idx, row in enumerate(rows[1:], start=2):
         row_padded = row + [""] * (9 - len(row))
@@ -228,9 +228,12 @@ def main():
             except ValueError:
                 pass
 
-        if posted_in_this_run > 0 and post_gap_seconds > 0:
-            print(f"Waiting {post_gap_seconds // 60} minutes before posting Row {idx}...")
-            time.sleep(post_gap_seconds)
+        last_ts = last_posted_at.get(page)
+        if last_ts is not None and post_gap_seconds > 0:
+            remaining = post_gap_seconds - (time.time() - last_ts)
+            if remaining > 0:
+                print(f"Waiting {remaining / 60:.1f} min before next {page} Reel (Row {idx})...")
+                time.sleep(remaining)
 
         ig_user_id, token = pages[page]
         print(f"Posting Row {idx} ({page}): {topic}")
@@ -241,7 +244,7 @@ def main():
             posted_at = datetime.fromtimestamp(time.time(), IST).strftime("%Y-%m-%d %H:%M:%S")
             update_row(sheets, spreadsheet_id, idx, "POSTED", ig_post_id, posted_at, "")
             posted_today[page] += 1
-            posted_in_this_run += 1
+            last_posted_at[page] = time.time()
             print(f"Row {idx} POSTED: {ig_post_id}")
         except Exception as e:
             retries = parse_retry_count(prev_error) + 1
