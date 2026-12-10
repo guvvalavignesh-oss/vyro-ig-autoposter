@@ -1,0 +1,39 @@
+name: ClauseZero Auto-Poster
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17,37,57 * * * *'
+
+concurrency:
+  group: clausezero-autoposter
+  cancel-in-progress: false
+
+jobs:
+  post-clausezero:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests google-api-python-client google-auth google-auth-oauthlib
+
+      - name: Run ClauseZero Auto-Poster
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets['GOOGLE_SERVICE_ACCOUNT_JSON'] }}
+          CZ_SPREADSHEET_ID: ${{ secrets['CZ_SPREADSHEET_ID'] }}
+          CZ_IG_USER_ID: ${{ secrets['CZ_IG_USER_ID'] }}
+          CZ_META_ACCESS_TOKEN: ${{ secrets['CZ_META_ACCESS_TOKEN'] }}
+          YT_CLIENT_ID: ${{ secrets['YT_CLIENT_ID'] }}
+          YT_CLIENT_SECRET: ${{ secrets['YT_CLIENT_SECRET'] }}
+          CZ_YT_REFRESH_TOKEN: ${{ secrets['CZ_YT_REFRESH_TOKEN'] }}
+          MAX_POSTS_PER_DAY: "30"
+          POST_GAP_SECONDS: "600"
+        run: python post_clausezero.py
