@@ -56,7 +56,25 @@ def download_drive_file(drive, file_id, dest_path):
             _, done = getattr(downloader, "next_chunk")()
 
 
-def wait_for_ig_container(token, container_id, timeout_sec=180):
+def make_drive_public(drive, file_id):
+    perm = drive.permissions().create(
+        fileId=file_id,
+        body={"type": "anyone", "role": "reader"},
+        fields="id",
+    ).execute()
+    return perm.get("id")
+
+
+def remove_drive_permission(drive, file_id, perm_id):
+    if not perm_id:
+        return
+    try:
+        drive.permissions().delete(fileId=file_id, permissionId=perm_id).execute()
+    except Exception:
+        pass
+
+
+def wait_for_ig_container(token, container_id, timeout_sec=240):
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
         res = requests.request(
@@ -74,40 +92,66 @@ def wait_for_ig_container(token, container_id, timeout_sec=180):
     raise TimeoutError(f"IG container {container_id} timed out")
 
 
-def publish_ig_reel(ig_user_id, token, video_path, caption):
-    c_res = requests.request(
-        "POST",
-        f"{GRAPH_BASE}/{ig_user_id}/media",
-        data={
-            "media_type": "REELS",
-            "upload_type": "resumable",
-            "caption": caption,
-            "share_to_feed": "true",
-            "access_token": token,
-        },
-        timeout=60,
-    ).json()
-    if "id" not in c_res:
-        raise RuntimeError(f"IG container create failed: {c_res}")
-    container_id = c_res["id"]
-
-    file_size = os.path.getsize(video_path)
-    with open(video_path, "rb") as f:
-        up_res = requests.request(
+def publish_ig_reel(drive, file_id, ig_user_id, token, video_path, caption):
+    container_id = None
+    try:
+        c_res = requests.request(
             "POST",
-            f"https://rupload.facebook.com/ig-api-upload/v21.0/{container_id}",
-            headers={
-                "Authorization": f"OAuth {token}",
-                "offset": "0",
-                "file_size": str(file_size),
+            f"{GRAPH_BASE}/{ig_user_id}/media",
+            data={
+                "media_type": "REELS",
+                "upload_type": "resumable",
+                "caption": caption,
+                "share_to_feed": "true",
+                "access_token": token,
             },
-            data=f,
-            timeout=180,
+            timeout=60,
         ).json()
-    if not up_res.get("success"):
-        raise RuntimeError(f"IG resumable upload failed: {up_res}")
+        if "id" not in c_res:
+            raise RuntimeError(f"IG container create failed: {c_res}")
+        container_id = c_res["id"]
 
-    wait_for_ig_container(token, container_id)
+        file_size = os.path.getsize(video_path)
+        with open(video_path, "rb") as f:
+            up_res = requests.request(
+                "POST",
+                f"https://rupload.facebook.com/ig-api-upload/v21.0/{container_id}",
+                headers={
+                    "Authorization": f"OAuth {token}",
+                    "offset": "0",
+                    "file_size": str(file_size),
+                },
+                data=f,
+                timeout=180,
+            ).json()
+        if not up_res.get("success"):
+            raise RuntimeError(f"IG resumable upload failed: {up_res}")
+    except Exception as resumable_err:
+        print(f"Resumable upload failed ({resumable_err}), trying Drive video_url fallback...")
+        perm_id = make_drive_public(drive, file_id)
+        try:
+            video_url = f"https://drive.google.com/uc?export=download&id={file_id}"
+            c_res = requests.request(
+                "POST",
+                f"{GRAPH_BASE}/{ig_user_id}/media",
+                data={
+                    "media_type": "REELS",
+                    "video_url": video_url,
+                    "caption": caption,
+                    "share_to_feed": "true",
+                    "access_token": token,
+                },
+                timeout=60,
+            ).json()
+            if "id" not in c_res:
+                raise RuntimeError(f"video_url container failed: {c_res}")
+            container_id = c_res["id"]
+            wait_for_ig_container(token, container_id)
+        finally:
+            remove_drive_permission(drive, file_id, perm_id)
+    else:
+        wait_for_ig_container(token, container_id)
+
     pub = requests.request(
         "POST",
         f"{GRAPH_BASE}/{ig_user_id}/media_publish",
@@ -230,7 +274,7 @@ def main():
                     print(f"Row {idx}: waiting for 10-min IG gap.")
                 else:
                     try:
-                        post_id = publish_ig_reel(ig_user_id, token, tmp_path, caption)
+                        post_id = publish_ig_reel(drive, file_id, ig_user_id, token, tmp_path, caption)
                         ts = now_ist().strftime("%Y-%m-%d %H:%M:%S")
                         update_ig_cols(sheets, spreadsheet_id, idx, "POSTED", str(post_id), ts, "")
                         posted_today += 1
