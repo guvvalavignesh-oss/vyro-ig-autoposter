@@ -12,7 +12,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 GRAPH_BASE = "https://graph.facebook.com/v21.0"
 SHEET_TAB = "Queue"
 MAX_POSTS_PER_DAY = int(os.environ.get("MAX_POSTS_PER_DAY", "30"))
-POST_GAP_SECONDS = int(os.environ.get("POST_GAP_SECONDS", "600"))
+POST_GAP_SECONDS = int(os.environ.get("POST_GAP_SECONDS", "3300"))
 MAX_RETRIES = 5
 
 
