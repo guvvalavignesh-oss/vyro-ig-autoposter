@@ -1,0 +1,29 @@
+name: VYRO Buzz Auto-Poster
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+
+jobs:
+  post-vyro-buzz:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests google-api-python-client google-auth
+
+      - name: Run VYRO Buzz Auto-Poster
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets['GOOGLE_SERVICE_ACCOUNT_JSON'] }}
+          VB_SPREADSHEET_ID: ${{ secrets['VB_SPREADSHEET_ID'] }}
+          VB_IG_USER_ID: ${{ secrets['VB_IG_USER_ID'] }}
+          VB_META_ACCESS_TOKEN: ${{ secrets['VB_META_ACCESS_TOKEN'] }}
+        run: python post_vyro_buzz.py
