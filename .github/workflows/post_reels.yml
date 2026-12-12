@@ -33,6 +33,8 @@ jobs:
           META_ACCESS_TOKEN_EN: ${{ secrets['META_ACCESS_TOKEN_EN'] }}
           IG_USER_ID_TE: ${{ secrets['IG_USER_ID_TE'] }}
           META_ACCESS_TOKEN_TE: ${{ secrets['META_ACCESS_TOKEN_TE'] }}
+          IG_USER_ID_HI: ${{ secrets['IG_USER_ID_HI'] }}
+          META_ACCESS_TOKEN_HI: ${{ secrets['META_ACCESS_TOKEN_HI'] }}
           YT_CLIENT_ID: ${{ secrets['YT_CLIENT_ID'] }}
           YT_CLIENT_SECRET: ${{ secrets['YT_CLIENT_SECRET'] }}
           YT_REFRESH_TOKEN: ${{ secrets['YT_REFRESH_TOKEN'] }}
