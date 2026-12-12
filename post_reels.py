@@ -242,6 +242,8 @@ def main():
         "EN": (os.environ["IG_USER_ID_EN"], os.environ["META_ACCESS_TOKEN_EN"]),
         "TE": (os.environ["IG_USER_ID_TE"], os.environ["META_ACCESS_TOKEN_TE"]),
     }
+    if os.environ.get("IG_USER_ID_HI") and os.environ.get("META_ACCESS_TOKEN_HI"):
+        pages["HI"] = (os.environ["IG_USER_ID_HI"], os.environ["META_ACCESS_TOKEN_HI"])
 
     res = sheets.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id,
@@ -255,17 +257,17 @@ def main():
     now_ist = datetime.fromtimestamp(time.time(), IST)
     today_str = now_ist.strftime("%Y-%m-%d")
 
-    posted_today = {"EN": 0, "TE": 0}
+    posted_today = {p: 0 for p in pages}
     for row in rows[1:]:
         row_padded = row + [""] * (11 - len(row))
         page, status, posted_at = row_padded[0].strip().upper(), row_padded[5].strip().upper(), row_padded[7].strip()
         if page in posted_today and status == "POSTED" and posted_at.startswith(today_str):
             posted_today[page] += 1
 
-    last_posted_at = {"EN": None, "TE": None}
+    last_posted_at = {p: None for p in pages}
     video_cache = {}
 
-    # 1. Instagram Reels Posting (EN & TE)
+    # 1. Instagram Reels Posting (EN, TE & HI)
     for idx, row in enumerate(rows[1:], start=2):
         row_padded = row + [""] * (11 - len(row))
         page = row_padded[0].strip().upper()
