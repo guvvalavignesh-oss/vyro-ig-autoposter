@@ -25,5 +25,6 @@ jobs:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets['GOOGLE_SERVICE_ACCOUNT_JSON'] }}
           VB_SPREADSHEET_ID: ${{ secrets['VB_SPREADSHEET_ID'] }}
           VB_IG_USER_ID: ${{ secrets['VB_IG_USER_ID'] }}
+          VB_FB_PAGE_ID: ${{ secrets['VB_FB_PAGE_ID'] }}
           VB_META_ACCESS_TOKEN: ${{ secrets['VB_META_ACCESS_TOKEN'] }}
         run: python post_vyro_buzz.py
