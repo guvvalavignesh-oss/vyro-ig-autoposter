@@ -192,10 +192,27 @@ def get_retry_count(error_log):
     return 0
 
 
+def post_to_facebook_page(fb_page_id: str, token: str, caption: str, video_path: str):
+    if not fb_page_id:
+        return
+    with open(video_path, "rb") as vf:
+        r = requests.request(
+            "POST",
+            f"https://graph.facebook.com/v22.0/{fb_page_id}/videos",
+            data={"description": caption, "access_token": token},
+            files={"source": ("reel.mp4", vf, "video/mp4")},
+            timeout=180,
+        )
+    if r.status_code != 200:
+        raise RuntimeError(f"FB Page publish failed ({r.status_code}): {r.text}")
+    print(f"FB Page POSTED: {r.json().get('id')}")
+
+
 def main():
     spreadsheet_id = os.environ["VB_SPREADSHEET_ID"]
     ig_user_id = os.environ["VB_IG_USER_ID"]
     token = os.environ["VB_META_ACCESS_TOKEN"]
+    fb_page_id = os.environ.get("VB_FB_PAGE_ID", "").strip()
 
     sheets, drive = get_google_services()
     res = sheets.spreadsheets().values().get(
@@ -261,6 +278,10 @@ def main():
                 "Error_Log": "",
             })
             print(f"Row {idx} POSTED to IG ({ig_id}) at {posted_ts} IST.")
+            try:
+                post_to_facebook_page(fb_page_id, token, caption, video_path)
+            except Exception as fb_err:
+                print(f"Row {idx} FB Page warning (IG unaffected): {fb_err}")
         except Exception as exc:
             retries = get_retry_count(err_log) + 1
             if retries < MAX_RETRIES:
