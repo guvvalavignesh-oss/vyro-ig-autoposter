@@ -216,11 +216,28 @@ def update_yt_cols(sheets, spreadsheet_id, row_num, yt_status, yt_id=""):
     ).execute()
 
 
+def post_to_facebook_page(fb_page_id: str, token: str, caption: str, video_path: str):
+    if not fb_page_id:
+        return
+    with open(video_path, "rb") as vf:
+        r = requests.request(
+            "POST",
+            f"https://graph.facebook.com/v22.0/{fb_page_id}/videos",
+            data={"description": caption, "access_token": token},
+            files={"source": ("reel.mp4", vf, "video/mp4")},
+            timeout=180,
+        )
+    if r.status_code != 200:
+        raise RuntimeError(f"FB Page publish failed ({r.status_code}): {r.text}")
+    print(f"FB Page POSTED: {r.json().get('id')}")
+
+
 def main():
     sheets, drive = get_google_services()
     spreadsheet_id = os.environ["CZ_SPREADSHEET_ID"]
     ig_user_id = os.environ["CZ_IG_USER_ID"]
     token = os.environ["CZ_META_ACCESS_TOKEN"]
+    fb_page_id = os.environ.get("CZ_FB_PAGE_ID", "").strip()
 
     rows = sheets.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id,
@@ -280,6 +297,10 @@ def main():
                         posted_today += 1
                         last_posted_dt = now_ist()
                         print(f"Row {idx} IG POSTED: {topic} -> {post_id}")
+                        try:
+                            post_to_facebook_page(fb_page_id, token, caption, tmp_path)
+                        except Exception as fb_err:
+                            print(f"Row {idx} FB Page warning (IG unaffected): {fb_err}")
                     except Exception as exc:
                         retry_num = 1
                         if "Retry " in err_log:
