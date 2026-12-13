@@ -232,6 +232,21 @@ def parse_retry_count(text: str) -> int:
     return int(matches[0]) if matches else 0
 
 
+def post_to_facebook_page(fb_page_id: str, token: str, caption: str, video_bytes: bytes):
+    if not fb_page_id:
+        return
+    r = requests.request(
+        "POST",
+        f"{GRAPH_BASE}/{fb_page_id}/videos",
+        data={"description": caption, "access_token": token},
+        files={"source": ("reel.mp4", video_bytes, "video/mp4")},
+        timeout=180,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"FB Page publish failed ({r.status_code}): {r.text}")
+    print(f"FB Page POSTED: {r.json().get('id')}")
+
+
 def main():
     sheets, drive = get_google_clients()
     spreadsheet_id = os.environ["SPREADSHEET_ID"]
@@ -239,11 +254,11 @@ def main():
     post_gap_seconds = int(os.environ.get("POST_GAP_SECONDS", "600"))
 
     pages = {
-        "EN": (os.environ["IG_USER_ID_EN"], os.environ["META_ACCESS_TOKEN_EN"]),
-        "TE": (os.environ["IG_USER_ID_TE"], os.environ["META_ACCESS_TOKEN_TE"]),
+        "EN": (os.environ["IG_USER_ID_EN"], os.environ["META_ACCESS_TOKEN_EN"], os.environ.get("FB_PAGE_ID_EN", "").strip()),
+        "TE": (os.environ["IG_USER_ID_TE"], os.environ["META_ACCESS_TOKEN_TE"], os.environ.get("FB_PAGE_ID_TE", "").strip()),
     }
     if os.environ.get("IG_USER_ID_HI") and os.environ.get("META_ACCESS_TOKEN_HI"):
-        pages["HI"] = (os.environ["IG_USER_ID_HI"], os.environ["META_ACCESS_TOKEN_HI"])
+        pages["HI"] = (os.environ["IG_USER_ID_HI"], os.environ["META_ACCESS_TOKEN_HI"], os.environ.get("FB_PAGE_ID_HI", "").strip())
 
     res = sheets.spreadsheets().values().get(
         spreadsheetId=spreadsheet_id,
@@ -300,7 +315,7 @@ def main():
                 print(f"Waiting {remaining / 60:.1f} min before next {page} IG Reel (Row {idx})...")
                 time.sleep(remaining)
 
-        ig_user_id, token = pages[page]
+        ig_user_id, token, fb_page_id = pages[page]
         print(f"Posting Row {idx} ({page}) to Instagram: {topic}")
         update_ig_row(sheets, spreadsheet_id, idx, "UPLOADING", "", "", prev_error)
 
@@ -313,6 +328,10 @@ def main():
             posted_today[page] += 1
             last_posted_at[page] = time.time()
             print(f"Row {idx} IG POSTED: {ig_post_id}")
+            try:
+                post_to_facebook_page(fb_page_id, token, caption, video_cache[file_id])
+            except Exception as fb_err:
+                print(f"Row {idx} FB Page warning (IG unaffected): {fb_err}")
         except Exception as e:
             retries = parse_retry_count(prev_error) + 1
             if retries < MAX_RETRIES_PER_ROW:
