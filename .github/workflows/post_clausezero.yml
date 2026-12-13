@@ -30,6 +30,7 @@ jobs:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets['GOOGLE_SERVICE_ACCOUNT_JSON'] }}
           CZ_SPREADSHEET_ID: ${{ secrets['CZ_SPREADSHEET_ID'] }}
           CZ_IG_USER_ID: ${{ secrets['CZ_IG_USER_ID'] }}
+          CZ_FB_PAGE_ID: ${{ secrets['CZ_FB_PAGE_ID'] }}
           CZ_META_ACCESS_TOKEN: ${{ secrets['CZ_META_ACCESS_TOKEN'] }}
           YT_CLIENT_ID: ${{ secrets['YT_CLIENT_ID'] }}
           YT_CLIENT_SECRET: ${{ secrets['YT_CLIENT_SECRET'] }}
